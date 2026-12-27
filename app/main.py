@@ -6,7 +6,9 @@ from fastapi.responses import JSONResponse
 
 from app.accounts.routes import router
 from app.database import initialize
+from app.business.routes import router as business_router
 from app.accounts.security import signing_key
+from app.mission.routes import router as mission_router
 
 
 @asynccontextmanager
@@ -18,6 +20,8 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Reachwork accounts", lifespan=lifespan)
 app.include_router(router, prefix="/api")
+app.include_router(business_router, prefix="/api")
+app.include_router(mission_router, prefix="/api")
 
 
 @app.exception_handler(RequestValidationError)
@@ -35,3 +39,6 @@ async def invalid_input(_: Request, exc: RequestValidationError):
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+from app.mission.agents import router as agents_router
+app.include_router(agents_router, prefix="/api")

@@ -17,7 +17,8 @@ def connect():
 
 
 def initialize():
-    schema = (ROOT / "db" / "001_accounts.sql").read_text(encoding="utf-8")
+    schemas = sorted((ROOT / "db").glob("*.sql"))
     with connect() as connection:
         connection.execute("SELECT pg_advisory_xact_lock(1980331001)")
-        connection.execute(schema)
+        for schema in schemas:
+            connection.execute(schema.read_text(encoding="utf-8"))

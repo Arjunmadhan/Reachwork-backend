@@ -23,3 +23,6 @@ Set `JWT_SECRET` to a randomly generated secret of at least 32 bytes in the igno
 Access JWTs expire after 15 minutes. The opaque refresh cookie remains valid for the eight-hour login session and issues new access JWTs through `POST /api/auth/refresh`. Both cookies are HttpOnly. The frontend retries authenticated requests once after a successful refresh.
 
 Protected routes verify the JWT and check its session and current account in PostgreSQL. This makes logout, password reset and updated permissions effective immediately. Existing accounts can sign in with their current credentials. Sessions from the previous authentication format require a new sign-in.
+
+
+Business details and customer requirements are shared per workspace and saved in PostgreSQL. Admins edit Business Details. Managers and Staff can read or edit requirements when granted the corresponding permissions in Team & Roles. Updates include a version to detect concurrent edits. Database schema files run under a transaction and advisory lock at startup.

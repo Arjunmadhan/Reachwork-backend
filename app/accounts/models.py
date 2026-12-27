@@ -6,6 +6,7 @@ Permission = Literal[
     "discover_leads", "manage_contacts", "draft_outreach", "view_inbox",
     "approve_outreach", "approve_meetings", "manage_agents", "view_tools",
     "manage_knowledge", "view_pipeline", "view_campaigns", "view_reports",
+    "view_requirements", "manage_requirements",
 ]
 PERMISSIONS = list(Permission.__args__)
 

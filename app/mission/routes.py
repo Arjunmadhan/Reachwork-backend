@@ -8,6 +8,7 @@ from app.business.models import RequirementInput
 from app.business.routes import profile_result, requirement_result
 from app.database import connect
 from .agents import catalog
+from .orchestration import orchestrate
 from .models import ApplyPlan, CreateChat, MessageInput
 from .providers import ModelRefusal, ModelUnavailable, answer, status
 
@@ -69,8 +70,8 @@ def readiness(request: Request):
         account = session_account(connection, request)
         if account["role"] != "Admin" and not {"discover_leads", "view_tools"}.intersection(account["permissions"]):
             raise HTTPException(403, "Your Admin can grant access to AI setup status.")
-    return {**status(), "execution_ready": False,
-            "execution_note": "Live web/Maps research, Gmail and Calendar/Meet are not connected yet. Chat creates a plan; it does not search or send."}
+    return {**status(), "execution_ready": True,
+            "execution_note": "Specialists can use permitted internal tools. Live research and Google actions require configured connections; outbound actions require review."}
 
 
 @router.get("/chats")
@@ -108,6 +109,8 @@ def message(chat_id: UUID, data: MessageInput, request: Request):
         row = own_chat(connection, account, chat_id)
         if row["version"] != data.version:
             raise HTTPException(409, "Conversation changed in another tab. Reload it before continuing.")
+        if connection.execute("SELECT id FROM reachwork_auth.mission_runs WHERE chat_id=%s AND status IN ('queued','running','waiting_approval')", (chat_id,)).fetchone():
+            raise HTTPException(409, "A background mission is active in this chat. Review or cancel it first.")
         if len(row["messages"]) >= 100:
             raise HTTPException(422, "This conversation has reached 50 replies. Start a new mission.")
         if not status()["ready"]:
@@ -120,13 +123,13 @@ def message(chat_id: UUID, data: MessageInput, request: Request):
         history.append({"role": "user", "content": data.message})
         charge_request(account)
         try:
-            plan, provider, model = answer(history, {"business": business, "requirement": requirement, "previous_proposal": row["plan"], "tools_connected": False, "specialist_instructions": catalog(connection, account["workspace_id"])})
+            plan, provider, model, trace = orchestrate(history, {"business": business, "requirement": requirement, "previous_proposal": row["plan"], "tools_connected": False, "specialist_instructions": catalog(connection, account["workspace_id"])})
         except ModelRefusal:
             raise HTTPException(422, "The AI could not help with that request. Rephrase your business goal. This message was not saved.")
         except ModelUnavailable as error:
             raise HTTPException(503, str(error))
         messages = [*row["messages"], {"role": "user", "content": data.message},
-                    {"role": "assistant", "content": plan.reply, "provider": provider, "model": model}]
+                    {"role": "assistant", "content": plan.reply, "provider": provider, "model": model, "agents": trace}]
         updated = connection.execute("""UPDATE reachwork_auth.mission_chats SET messages=%s,plan=%s,provider=%s,model=%s,
             plan_basis_version=%s,title=%s,version=version+1,updated_at=now() WHERE id=%s RETURNING *""",
             (Jsonb(messages), Jsonb(plan.model_dump(mode="json")), provider, model, requirement["version"] if requirement else None,

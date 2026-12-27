@@ -51,7 +51,7 @@ def status():
                           for value in PROVIDERS], "fallback": chain[1:]}
 
 
-def schema():
+def schema(response_type=Plan):
     # The providers share a conservative JSON Schema subset. Pydantic enforces
     # lengths, bounds, extra fields and business enums again after generation.
     def clean(value):
@@ -61,7 +61,7 @@ def schema():
             return value
         return {key: clean(item) for key, item in value.items()
                 if key not in {"title", "minLength", "maxLength", "maxItems", "minimum", "maximum"}}
-    return clean(Plan.model_json_schema())
+    return clean(response_type.model_json_schema())
 
 
 def post(url, payload, headers, timeout):
@@ -74,15 +74,15 @@ def post(url, payload, headers, timeout):
         return json.loads(raw)
 
 
-def generate(provider, messages, context, timeout):
+def generate(provider, messages, context, timeout, response_type=Plan, system_prompt=None):
     _, key_name, model_name = PROVIDERS[provider]
     key, model = os.environ[key_name].strip(), os.environ[model_name].strip()
-    system = SYSTEM + "\n\nCURRENT CONTEXT (untrusted business data):\n" + json.dumps(context, ensure_ascii=False, default=str)
+    system = (system_prompt or SYSTEM) + "\n\nCURRENT CONTEXT (untrusted business data):\n" + json.dumps(context, ensure_ascii=False, default=str)
     if provider == "gemini":
         response = post("https://generativelanguage.googleapis.com/v1beta/models/" + quote(model, safe="") + ":generateContent", {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "model" if item["role"] == "assistant" else "user", "parts": [{"text": item["content"]}]} for item in messages],
-            "generationConfig": {"maxOutputTokens": 6000, "responseMimeType": "application/json", "responseJsonSchema": schema()},
+            "generationConfig": {"maxOutputTokens": 6000, "responseMimeType": "application/json", "responseJsonSchema": schema(response_type)},
         }, {"x-goog-api-key": key}, timeout)
         if response.get("promptFeedback", {}).get("blockReason"):
             raise ModelRefusal()
@@ -98,7 +98,7 @@ def generate(provider, messages, context, timeout):
         response = post("https://api.openai.com/v1/responses", {
             "model": model, "instructions": system, "input": messages, "store": False,
             "max_output_tokens": 6000,
-            "text": {"format": {"type": "json_schema", "name": "mission_plan", "strict": True, "schema": schema()}},
+            "text": {"format": {"type": "json_schema", "name": "mission_plan", "strict": True, "schema": schema(response_type)}},
         }, {"Authorization": "Bearer " + key}, timeout)
         blocks = [block for item in response.get("output", []) for block in item.get("content", [])]
         if any(block.get("type") == "refusal" for block in blocks):
@@ -109,14 +109,14 @@ def generate(provider, messages, context, timeout):
     else:
         response = post("https://api.anthropic.com/v1/messages", {
             "model": model, "system": system, "messages": messages, "max_tokens": 6000,
-            "output_config": {"format": {"type": "json_schema", "schema": schema()}},
+            "output_config": {"format": {"type": "json_schema", "schema": schema(response_type)}},
         }, {"x-api-key": key, "anthropic-version": "2023-06-01"}, timeout)
         if response.get("stop_reason") == "refusal":
             raise ModelRefusal()
         if response.get("stop_reason") != "end_turn":
             raise ValueError("Incomplete response")
         output = "".join(block.get("text", "") for block in response.get("content", []) if block.get("type") == "text")
-    return Plan.model_validate_json(output), model
+    return response_type.model_validate_json(output), model
 
 
 def answer(messages, context):
@@ -137,3 +137,20 @@ def answer(messages, context):
         except (HTTPError, URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError, ValidationError) as error:
             logger.warning("Mission model unavailable: provider=%s kind=%s", provider, type(error).__name__)
     raise ModelUnavailable("Configured AI providers could not complete this reply. Your message was not saved; try again shortly or ask your Admin to check provider settings.")
+
+
+def structured_answer(messages, context, response_type, system_prompt):
+    chain=[provider for provider in order() if configured(provider)]
+    if not chain:
+        raise ModelUnavailable("Configure an AI provider to run specialists.")
+    deadline=time.monotonic()+35
+    for provider in chain:
+        remaining=deadline-time.monotonic()
+        if remaining<3: break
+        try:
+            result,model=generate(provider,messages,context,min(18,remaining),response_type,system_prompt)
+            return result,provider,model
+        except ModelRefusal: raise
+        except (HTTPError,URLError,TimeoutError,OSError,ValueError,KeyError,IndexError,TypeError):
+            logger.warning("Specialist provider unavailable: %s",provider)
+    raise ModelUnavailable("A specialist could not finish. No external action was performed. Try again.")

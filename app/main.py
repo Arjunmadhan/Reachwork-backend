@@ -15,7 +15,12 @@ from app.mission.routes import router as mission_router
 async def lifespan(_: FastAPI):
     signing_key()
     initialize()
-    yield
+    from app.mission.jobs import start_worker, stop_worker
+    start_worker()
+    try:
+        yield
+    finally:
+        stop_worker()
 
 
 app = FastAPI(title="Reachwork accounts", lifespan=lifespan)
@@ -42,3 +47,18 @@ def health():
 
 from app.mission.agents import router as agents_router
 app.include_router(agents_router, prefix="/api")
+
+from app.mission.google import router as google_router
+from app.mission.jobs import router as execution_router
+from app.mission.documents import router as document_router
+app.include_router(google_router,prefix="/api")
+app.include_router(execution_router,prefix="/api")
+app.include_router(document_router,prefix="/api")
+
+@app.middleware("http")
+async def redact_google_callback_query(request: Request, call_next):
+    try:
+        return await call_next(request)
+    finally:
+        if request.url.path == "/api/google/callback":
+            request.scope["query_string"] = b""

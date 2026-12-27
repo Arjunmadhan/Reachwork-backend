@@ -1,3 +1,7 @@
+# Current execution implementation
+
+See [EXECUTION.md](EXECUTION.md) for the current background agent/tool workflow and Google setup. The original planning-layer notes below describe the earlier stage.
+
 # Mission Studio AI setup
 
 Mission Studio now has a persistent conversational requirement planner. Gemini is the default; OpenAI and Claude are supported fallback providers. This is the planning layer, not a live discovery or sending integration.

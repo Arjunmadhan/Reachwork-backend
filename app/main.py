@@ -1,0 +1,37 @@
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+from app.accounts.routes import router
+from app.database import initialize
+from app.accounts.security import signing_key
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    signing_key()
+    initialize()
+    yield
+
+
+app = FastAPI(title="Reachwork accounts", lifespan=lifespan)
+app.include_router(router, prefix="/api")
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_input(_: Request, exc: RequestValidationError):
+    fields = {error["loc"][-1] for error in exc.errors() if error["loc"]}
+    if "password" in fields:
+        message = "Password must contain 8 to 128 characters."
+    elif "email" in fields:
+        message = "Enter a valid email address."
+    else:
+        message = "Check the information you entered and try again."
+    return JSONResponse(status_code=422, content={"detail": message})
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}

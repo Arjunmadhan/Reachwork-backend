@@ -19,26 +19,40 @@ failures=set()
 
 def fake_model(messages,context,response_type,prompt):
     task=messages[-1]['content']
+    if response_type is o.ContextDecision:
+        if task=='clarify fixture':return o.ContextDecision(needs_clarification=True,questions=['Which service should I focus on?'],summary='An essential service is missing',requirement_id=None),'gemini','fixture-model'
+        return o.ContextDecision(needs_clarification=False,questions=[],summary='Fixture context resolved',requirement_id=None),'gemini','fixture-model'
+    if response_type is o.DepartmentRouting:
+        names=['business','research'] if 'extract' in task else ['communication','governance'] if 'email' in task else ['relationship'] if 'meeting' in task else ['business']
+        return o.DepartmentRouting(assignments=[o.DepartmentAssignment(supervisor_id='supervisor-'+name,task='Complete the business task') for name in names]),'gemini','fixture-model'
     if response_type is o.Routing:
         ids=['agent-9','agent-7'] if 'extract' in task else ['agent-13','agent-21'] if 'email' in task else ['agent-3'] if 'meeting' in task else ['agent-20']
+        ids=[i for i in ids if i in {a['id'] for a in context['available_specialists']}]
         return o.Routing(assignments=[o.Assignment(agent_id=i,task='Complete the assigned business task') for i in ids]),'gemini','fixture-model'
-    if response_type is o.ToolStep:
-        agent=context['specialist']['id'];results=context['tool_results']
-        if 'fail once' in task and agent=='agent-7' and task not in failures:
-            failures.add(task);raise ModelUnavailable('Fixture transient failure')
-        name='';arguments={}
-        if agent=='agent-9':
-            if not results:name='list_uploaded_files'
-            elif len(results)==1:name='extract_contacts';arguments={'document_id':str(results[0]['result'][0]['id']),'country':'IN'}
-        elif agent=='agent-13' and not results:name='create_outreach_draft';arguments={'to':'fixture-recipient@example.com','subject':'Fixture Uncertain' if 'uncertain' in task else 'Review our services','body':'This is an isolated test draft.'}
-        elif agent=='agent-3' and not results:name='propose_meeting';arguments={'to':'fixture-recipient@example.com','title':'Test meeting','start':'2027-01-15T10:00:00+05:30','end':'2027-01-15T10:30:00+05:30'}
-        elif agent=='agent-21' and not results:name='check_action_policy'
-        elif agent=='agent-20' and not results:name='get_business_profile'
-        contribution=None if name else o.Contribution(status='completed',summary='Completed assigned test task using tool results',findings=['Tool results were reviewed'],missing_information=[])
-        return o.ToolStep(tool_name=name,arguments_json=json.dumps(arguments),contribution=contribution),'gemini','fixture-model'
     if response_type is o.Plan:
         return o.Plan(reply='The team processed the task. Review any pending actions in Inbox.',draft=None,opportunities=[],research=[],questions=[]),'gemini','fixture-model'
     return o.Contribution(status='completed',summary='Completed fixture task',findings=[],missing_information=[]),'gemini','fixture-model'
+
+
+def fake_native(messages,context,prompt,specs,turns):
+    task=messages[-1]['content']
+    from app.mission.agents import SEEDS
+    agent=next(a['id'] for a in SEEDS if ('SPECIALIST INSTRUCTIONS:\n'+a['system_prompt']) in prompt)
+    results=[turn['result'] for turn in turns]
+    if 'fail once' in task and agent=='agent-7' and task not in failures:
+        failures.add(task);raise ModelUnavailable('Fixture transient failure')
+    name='';arguments={}
+    if agent=='agent-9':
+        if not results:name='list_uploaded_files'
+        elif len(results)==1:name='extract_contacts';arguments={'document_id':str(results[0]['result'][0]['id']),'country':'IN'}
+    elif agent=='agent-13' and not results:name='create_outreach_draft';arguments={'to':'fixture-recipient@example.com','subject':'Fixture Uncertain' if 'uncertain' in task else 'Review our services','body':'This is an isolated test draft.'}
+    elif agent=='agent-3' and not results:name='propose_meeting';arguments={'to':'fixture-recipient@example.com','title':'Test meeting','start':'2027-01-15T10:00:00+05:30','end':'2027-01-15T10:30:00+05:30'}
+    elif agent=='agent-21' and not results:name='check_action_policy'
+    elif agent=='agent-20' and not results:name='get_business_profile'
+    if not name:
+        return {'name':'finish_contribution','args':o.Contribution(status='completed',summary='Completed assigned fixture task',findings=['Tool results reviewed'],missing_information=[]).model_dump(),'id':'finish'},'gemini','fixture-model'
+    return {'name':name,'args':arguments,'id':'fixture-'+str(len(turns))},'gemini','fixture-model'
+
 
 def fake_google(url,method='GET',data=None,headers=None,form=False):
     if 'oauth2.googleapis.com/token' in url:return {'access_token':'fixture-access','refresh_token':'fixture-refresh','scope':' '.join(google.SCOPES),'expires_in':3600}
@@ -60,8 +74,9 @@ def server(port):
     from app.main import app
     import uvicorn
     o.structured_answer=fake_model
+    o.invoke_native=fake_native
     from app.mission import providers
-    providers.post=lambda *args,**kwargs: (_ for _ in ()).throw(AssertionError('Live model HTTP is forbidden in fixture tests'))
+    providers.create_model=lambda *args,**kwargs: (_ for _ in ()).throw(AssertionError('Live model HTTP is forbidden in fixture tests'))
     google.request_json=fake_google
     uvicorn.run(app,host='127.0.0.1',port=port,log_level='warning')
 
@@ -113,6 +128,64 @@ def check():
         ledger=[event for event in done['events'] if event['kind']=='agent_finished' and event['detail'].get('name')=='Ledger']
         assert len(ledger)==1,'Completed checkpoint must not rerun Ledger'
         saved,_=api('mission/chats/'+chat['id'],cookies=cookies);assert len(saved['messages'])==2 and saved['messages'][-1]['agents']
+        clarification,question_chat=start(cookies,'clarify fixture')
+        wait(clarification['id'],cookies,{'waiting_input'})
+        question,_=api('mission/chats/'+question_chat['id'],cookies=cookies)
+        assert question['plan']['questions']==['Which service should I focus on?']
+        resumed,_=api('execution/runs','POST',{'chat_id':question['id'],'version':question['version'],'request_id':str(uuid4()),'message':'Use software development services'},cookies,202)
+        wait(resumed['id'],cookies,{'completed'})
+        continued,_=api('mission/chats/'+question['id'],cookies=cookies)
+        assert len(continued['messages'])==4 and continued['messages'][1]['content']=='Which service should I focus on?'
+        # Phase 2: real local storage and APIs with captured fixture evidence only.
+        from app.mission import leads
+        business,_=api('business',cookies=cookies)
+        api('business','PUT',{'version':business['version'],'name':'Reachwork Execution Test Company','industry':'IT services','offer':'Website development and AI automation','region':'Chennai'},cookies)
+        requirement,_=api('requirements','POST',{'version':0,'name':'Chennai jewellery clients','goal':'Find suitable businesses','audience':'Jewellery retailers','location':'Chennai','status':'Active'},cookies,201)
+        actor={'id':admin['id'],'workspace_id':admin['workspaceId'],'role':'Admin','permissions':[]}
+        ctx={'workspace_id':admin['workspaceId'],'user_id':admin['id'],'run_id':done['id'],'requirement':requirement}
+        evidence_text='Example Jewels is a jewellery retailer in Chennai. Enquiries are handled by phone. Email sales@example.com. Phone +14155552671.'
+        captured=leads.capture({'url':'https://fixture.example.com/jewels','text':evidence_text},ctx,'fetch_webpage')
+        again=leads.capture({'url':'https://fixture.example.com/jewels','text':evidence_text},ctx,'fetch_webpage')
+        assert captured['evidence_records'][0]['id']==again['evidence_records'][0]['id']
+        candidate=tools.Lead(name='Example Jewels',source_url='https://fixture.example.com/jewels',email='sales@example.com',phone='+14155552671',evidence='Example Jewels is a jewellery retailer in Chennai.')
+        lead=leads.save_candidate(candidate,ctx);repeat=leads.save_candidate(candidate,ctx);assert lead['id']==repeat['id']
+        assert lead['version']==repeat['version'],'Identical discovery must not invalidate existing qualification'
+        from test_discovery import PAYLOAD
+        import copy
+        qualification=copy.deepcopy(PAYLOAD);qualification['lead_id']=str(lead['id'])
+        evidence_id=str(captured['evidence_records'][0]['id'])
+        for criterion in qualification['criteria']:
+            for observation in criterion['observations']:observation['evidence_id']=evidence_id
+        for opportunity in qualification['opportunities']:
+            for observation in opportunity['observations']:observation['evidence_id']=evidence_id
+        report=leads.qualify(leads.Qualification.model_validate(qualification),ctx,actor)
+        assert report['status']=='Qualified'
+        saved_lead,_=api('leads/'+str(lead['id']),cookies=cookies)
+        assert saved_lead['stage']=='Qualified' and not saved_lead['qualification_stale'] and saved_lead['evidence']
+        api('leads/'+str(lead['id']),cookies=outsider,expected=404)
+        update={'stage':'Interested','version':saved_lead['version'],'note':'Owner recorded a positive response'}
+        api('leads/'+str(lead['id'])+'/stage','PATCH',update,cookies)
+        api('leads/'+str(lead['id'])+'/stage','PATCH',update,cookies,409)
+        profile,_=api('business',cookies=cookies)
+        api('business','PUT',{'version':profile['version'],'name':'Reachwork Execution Test Company','industry':'IT services','offer':'Website development and AI automation','region':'Chennai','instructions':'Review changed targeting'},cookies)
+        stale_lead,_=api('leads/'+str(lead['id']),cookies=cookies);assert stale_lead['qualification_stale']
+        try:leads.outreach_guard('sales@example.com',ctx,actor)
+        except tools.ToolError:pass
+        else:raise AssertionError('Stale qualification must block prospect outreach')
+        hierarchy,_=api('agents/hierarchy',cookies=cookies)
+        assert len(hierarchy['supervisors'])==5 and sum(len(t['members']) for t in hierarchy['supervisors'])==24
+        supervisor=hierarchy['supervisors'][0]
+        settings={'version':supervisor['version'],'system_prompt':supervisor['system_prompt'],'knowledge':supervisor['knowledge']}
+        api('agents/supervisors/'+supervisor['id'],'PUT',settings,cookies)
+        api('agents/supervisors/'+supervisor['id'],'PUT',settings,cookies,409)
+        imported=tools.save_uploaded_candidate(tools.UploadedCandidate(document_id=files['id'],name='Example',email='client@example.com',phone='+14155552671',evidence='Example,+14155552671,client@example.com'),ctx,actor)
+        uploaded,_=api('leads/'+str(imported['id']),cookies=cookies)
+        assert uploaded['details']['source_document']==files['id'] and uploaded['evidence'][0]['kind']=='document'
+        restricted={'id':other['id'],'workspace_id':other['workspaceId'],'role':'Admin','permissions':[]}
+        try:tools.save_uploaded_candidate(tools.UploadedCandidate(document_id=files['id'],name='Example',email='client@example.com',evidence='Example,+14155552671,client@example.com'),{**ctx,'workspace_id':other['workspaceId']},restricted)
+        except tools.ToolError:pass
+        else:raise AssertionError('Uploaded documents must remain tenant-isolated')
+        print('Phase 2 database checks passed: evidence provenance/deduplication, qualification, pipeline freshness/concurrency, tenant isolation and supervisor settings.',flush=True)
         # Review and action execution use a fake Google connection and fake endpoints.
         from cryptography.fernet import Fernet
         # The child key cannot be accessed here; use the actual OAuth callback route

@@ -19,7 +19,7 @@ from app.accounts.security import admin_account, session_account, refresh_accoun
 from app.database import connect
 
 router=APIRouter(prefix='/google')
-SCOPES=['openid','email','https://www.googleapis.com/auth/gmail.send','https://www.googleapis.com/auth/calendar.events','https://www.googleapis.com/auth/calendar.freebusy']
+SCOPES=['openid','email','https://www.googleapis.com/auth/gmail.send','https://www.googleapis.com/auth/calendar.events','https://www.googleapis.com/auth/calendar.freebusy','https://www.googleapis.com/auth/gmail.readonly']
 
 class GoogleError(Exception): pass
 
@@ -155,14 +155,14 @@ def web_search(query):
     return {'source':'Google Custom Search','items':[{k:item.get(k) for k in ('title','link','snippet')} for item in data.get('items',[])]}
 
 def calendar_freebusy(workspace_id,start,end):
-    token=access_token(workspace_id,SCOPES[-1])
+    token=access_token(workspace_id,SCOPES[4])
     return request_json('https://www.googleapis.com/calendar/v3/freeBusy','POST',{'timeMin':start,'timeMax':end,'items':[{'id':'primary'}]}, {'Authorization':'Bearer '+token})
 
 def send_email(workspace_id,payload):
     token=access_token(workspace_id,SCOPES[2])
     with connect() as connection:sender=connection.execute('SELECT email FROM reachwork_auth.google_connections WHERE workspace_id=%s',(workspace_id,)).fetchone()['email']
     message=EmailMessage();message['To']=payload['to'];message['From']=sender;message['Subject']=payload['subject'];message.set_content(payload['body'])
-    return request_json('https://gmail.googleapis.com/gmail/v1/users/me/messages/send','POST',{'raw':base64.urlsafe_b64encode(message.as_bytes()).decode()}, {'Authorization':'Bearer '+token})
+    return request_json('https://gmail.googleapis.com/gmail/v1/users/me/messages/send','POST',{'raw':base64.urlsafe_b64encode(message.as_bytes()).decode(),**({'threadId':payload['thread_external_id']} if payload.get('thread_external_id') else {})}, {'Authorization':'Bearer '+token})
 
 def create_meeting(workspace_id,payload,action_id):
     token=access_token(workspace_id,SCOPES[3]);event_id='r'+str(action_id).replace('-','')

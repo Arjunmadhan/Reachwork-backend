@@ -1,67 +1,37 @@
-# Current execution implementation
+# ReachWork AI setup — Phase 1
 
-See [EXECUTION.md](EXECUTION.md) for the current background agent/tool workflow and Google setup. The original planning-layer notes below describe the earlier stage.
+See [PHASE_1.md](PHASE_1.md) for architecture, supported voice languages and verification limits.
 
-# Mission Studio AI setup
+Use the existing `.env.example` as the only environment template. Keep secrets in backend `.env`, never frontend variables or chat. Existing values are preserved.
 
-Mission Studio now has a persistent conversational requirement planner. Gemini is the default; OpenAI and Claude are supported fallback providers. This is the planning layer, not a live discovery or sending integration.
+Provider priority is Gemini → OpenRouter → Groq → OpenAI → Claude. Set both API key and a native-tool-capable model identifier to enable a provider; leave either blank to skip it. Old AI_PROVIDER and AI_FALLBACK_PROVIDERS settings are deprecated in Phase 1: this product uses the requested fixed order.
 
-## Configure the backend
+| Provider | Key | Model |
+|---|---|---|
+| Gemini | GEMINI_API_KEY | GEMINI_MODEL |
+| OpenRouter | OPENROUTER_API_KEY | OPENROUTER_MODEL |
+| Groq | GROQ_API_KEY | GROQ_MODEL |
+| OpenAI | OPENAI_API_KEY | OPENAI_MODEL |
+| Claude | ANTHROPIC_API_KEY | ANTHROPIC_MODEL |
 
-Add these server-only values to `backend/.env`, then restart your running backend. Use a currently available model ID from each provider account. At least one enabled provider needs both its key and model ID. Keys are never entered in the UI or sent to the frontend.
+Sarvam voice: SARVAM_API_KEY. Defaults: SARVAM_STT_MODEL=saaras:v4, SARVAM_TTS_MODEL=bulbul:v4-flash, SARVAM_TTS_SPEAKER=shubh_enhi_ads. All documented input languages and the smaller output-language set are available in the voice selectors. Read the language support details in PHASE_1.md before changing models. Sarvam-105b is a text model, not a replacement for STT/TTS.
 
-```dotenv
-AI_PROVIDER=gemini
-AI_FALLBACK_PROVIDERS=openai,claude
+Install backend dependencies and restart services:
 
-GEMINI_API_KEY=
-GEMINI_MODEL=
-
-OPENAI_API_KEY=
-OPENAI_MODEL=
-
-ANTHROPIC_API_KEY=
-ANTHROPIC_MODEL=
+```powershell
+cd C:\ReachWork\backend
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-Only Gemini is needed to start. Leave unused provider keys/models blank. To disable fallback entirely, set `AI_FALLBACK_PROVIDERS=`. To change the primary provider, set `AI_PROVIDER` to `gemini`, `openai` or `claude`.
+```powershell
+cd C:\ReachWork\frontend
+npm run dev
+```
 
-Configured fallbacks receive the same business context and conversation when a provider times out, returns an API error or produces an invalid/incomplete structured response. A provider refusal stops the request instead of trying another provider. The UI identifies the provider/model that replied. Configuration status means values exist, not that a paid API request has already verified their validity.
+Tools & data shows configuration status. Configured does not mean a live API request was verified. Missing keys produce clear unavailable status. Voice input uses a user-triggered microphone recording, then returns editable text; it does not auto-submit or approve actions. Spoken replies are optional. Audio is not stored in ReachWork's database.
 
-Business context includes saved services, target regions, business rules, the selected customer requirement and the latest proposal. Business phone/email are deliberately omitted from the model context. Up to 16 recent messages accompany the proposal. Chats belong to the signed-in user within their workspace and persist in PostgreSQL. AI requests are limited to 30 per user per 15 minutes and 50 replies per conversation. Set provider-side spend limits for deployment.
+Manual checks after configuring keys (only when live testing is explicitly requested): missing-context clarification, known-context task routing, permitted-tool execution, failed-provider fallback, transcript review, playback/cancel, permission revocation and approval boundaries. Never use a real client recipient for a development fixture.
 
-## Try the workflow
-
-1. Save the business profile with the services you actually offer.
-2. Open Mission Studio → Plan with AI. Optionally select an active saved requirement first.
-3. Describe the goal and target customers. Continue the conversation to refine it; the right-hand plan updates after each successful reply.
-4. Review the suggested source, service hypotheses and evidence to check. These are proposals, not verified customer leads.
-5. Admins and members with `manage_requirements` can save a new Draft or explicitly update a linked requirement. Updates retain the existing status, channel, approval rule and contact limit. Concurrent edits are rejected rather than overwritten.
-6. Open Customer requirements to review/activate the saved Draft. Saving does not search or send messages.
-
-Existing sample discovery remains in an explicitly labeled **Sample discovery** tab. It is independent of the AI planning results.
-
-## Google execution integration remains to implement
-
-Gmail, Calendar/Meet and Maps/Places are not connected in this change. The Tools screen reports that status accurately; it no longer pretends that clicking a preview button connected an account.
-
-The next implementation needs Google Cloud OAuth credentials and consent configuration for Gmail/Calendar, plus Maps Platform/Places API configuration and billing. A Google login alone does not enable all of these APIs. No Google tokens are requested or stored yet. No messages, ads or meeting invites are sent by the planner. Contact eligibility, approved recipients/content, calendar ownership and granted team permissions must be enforced by the execution layer, not model text.
-
-## Implementation
-
-- `app/mission/models.py`: typed plan/chat inputs, server validation.
-- `app/mission/providers.py`: Gemini GenerateContent, OpenAI Responses, Claude Messages adapters; bounded timeout, structured output, configured fallback, sanitized failures.
-- `app/mission/system.txt`: industry-neutral requirement planning and evidence rules.
-- `app/mission/routes.py`: authenticated user/workspace-scoped history and explicit save/apply endpoints.
-- `db/003_mission_chat.sql`: persistent chats and request usage windows.
-- `features/workspace/mission-chat.tsx` and `styles/mission-chat.css`: responsive chat/proposal workspace.
-
-Provider API keys, access tokens and raw upstream error bodies are not returned in API responses or logged. Existing HttpOnly JWT session and same-origin proxy protections also apply to mission routes.
-
-## Provider references
-
-- [Gemini GenerateContent](https://ai.google.dev/api/generate-content)
-- [Gemini structured outputs](https://ai.google.dev/gemini-api/docs/structured-output)
-- [OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
-- [Claude structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)
-- [Google Places setup](https://developers.google.com/maps/documentation/places/web-service/get-api-key)
+Mocked tests do not need provider keys. They isolate database workspaces and worker queues and patch model/external adapters. Do not remove fixture queue isolation.

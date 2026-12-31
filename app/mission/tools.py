@@ -280,6 +280,17 @@ def available(agent_id,account):
 
 def execute(name,arguments,ctx):
     account=live_account(ctx['user_id'],ctx['workspace_id']);entry=REGISTRY.get(name)
+    task=ctx.get('channel_task')
+    if task:
+        from app.channels.automation import validate_task
+        from app.channels.providers import ChannelError
+        if name not in INCOMING_TOOLS:raise ToolError('This inbox task cannot use that tool.')
+        try:
+            with connect() as c:thread,_,_=validate_task(c,account,task)
+        except ChannelError as error:raise ToolError(str(error))
+        requested=arguments.get('thread_id') or (arguments.get('id') if name=='get_channel_conversation' else None)
+        if requested and str(requested)!=str(thread['id']):raise ToolError('This task belongs to another conversation.')
+        if arguments.get('recipient_id') and str(arguments['recipient_id'])!=str(thread['recipient_id']):raise ToolError('This task belongs to another recipient.')
     if not entry or name not in {item['name'] for item in available(ctx['agent_id'],account)}:raise ToolError('This specialist is not authorized to use that tool.')
     values=entry['model'].model_validate(arguments)
     result=entry['call'](values,ctx,account)
@@ -379,10 +390,10 @@ from app.channels.service import Proposal as ChannelProposal
 def channel_recipients(data,ctx,account):
     with connect() as c:return c.execute('SELECT id,channel,address,name,consent,started_chat,last_inbound FROM reachwork_auth.channel_recipients WHERE workspace_id=%s ORDER BY updated_at DESC LIMIT 100',(ctx['workspace_id'],)).fetchall()
 
-@tool('prepare_channel_outreach',ChannelProposal,'draft_outreach',{'agent-2','agent-13','agent-14','agent-15'},'Prepare an exact Gmail/WhatsApp/Telegram message for a saved recipient. Applies channel eligibility and template rules. Creates a pending owner-review proposal; never sends or approves.')
+@tool('prepare_channel_outreach',ChannelProposal,'draft_outreach',{'agent-2','agent-13','agent-14','agent-15'},'Prepare an exact Gmail/WhatsApp/Telegram message for a saved recipient. Applies channel eligibility and template rules. Freeform content creates a pending review proposal; an allowlisted WhatsApp template may be policy-authorized for autonomous outreach. Returns queue status, never guaranteed delivery.')
 def channel_proposal(data,ctx,account):
     from app.channels import service,providers
-    try:return service.propose(data,account)
+    try:return service.propose(data,account,automatic_candidate=bool(data.template_id),proof=ctx.get('channel_task'),source_run_id=ctx.get('run_id'))
     except providers.ChannelError as error:raise ToolError(str(error))
 
 @tool('list_channel_threads',Empty,'view_inbox',{'agent-18','agent-13','agent-2','agent-3','agent-17','agent-19'},'List actual connected customer conversations; use these identifiers rather than inventing a thread or recipient.')
@@ -414,7 +425,34 @@ def classify_reply(data,ctx,account):
 def approved_channel_templates(data,ctx,account):
     with connect() as c:return c.execute("SELECT template_id,name,language,components FROM reachwork_auth.channel_templates WHERE workspace_id=%s AND status='APPROVED' ORDER BY name LIMIT 100",(ctx['workspace_id'],)).fetchall()
 
-@tool('get_messaging_channel_status',Empty,'draft_outreach',{'agent-2','agent-13','agent-14','agent-15','agent-18','agent-21'},'Read verified connection metadata and review policy. Credentials are never returned. This release requires explicit message approval.')
+@tool('get_messaging_channel_status',Empty,'draft_outreach',{'agent-2','agent-13','agent-14','agent-15','agent-18','agent-21'},'Read verified connection metadata and review policy. Credentials are never returned. Automatic execution is available only for exact Admin-approved content and enabled server policy.')
 def messaging_status(data,ctx,account):
     from app.channels.service import policy
-    with connect() as c:return {'connections':c.execute('SELECT kind,identity,verified,webhook_ready,enabled FROM reachwork_auth.channel_connections WHERE workspace_id=%s',(ctx['workspace_id'],)).fetchall(),'google':google.connection_status(ctx['workspace_id']),'policy':policy(c,ctx['workspace_id']),'mode':'manual review required'}
+    with connect() as c:return {'connections':c.execute('SELECT kind,identity,verified,webhook_ready,enabled FROM reachwork_auth.channel_connections WHERE workspace_id=%s',(ctx['workspace_id'],)).fetchall(),'google':google.connection_status(ctx['workspace_id']),'policy':policy(c,ctx['workspace_id']),'mode':policy(c,ctx['workspace_id'])['mode']}
+
+
+INCOMING_TOOLS={'get_business_profile','get_agent_configuration','search_knowledge','get_channel_conversation','classify_channel_reply','prepare_channel_outreach','list_approved_channel_templates','get_messaging_channel_status','list_channel_playbooks','prepare_approved_channel_reply'}
+
+@tool('list_channel_playbooks',Empty,'draft_outreach',{'agent-2','agent-13','agent-14','agent-15','agent-18','agent-21'},'Read exact Admin-approved answers and outreach playbooks. Match the actual question and business context; do not use an unrelated answer merely to enable automatic delivery.')
+def channel_playbooks(data,ctx,account):
+    with connect() as c:return c.execute('SELECT id,kind,title,question,subject,body,channels,auto_allowed,version FROM reachwork_auth.channel_playbooks WHERE workspace_id=%s AND active ORDER BY title LIMIT 100',(ctx['workspace_id'],)).fetchall()
+
+class ApprovedReply(Input):
+    playbook_id:UUID
+    recipient_id:UUID
+    thread_id:UUID|None=None
+
+@tool('prepare_approved_channel_reply',ApprovedReply,'draft_outreach',{'agent-2','agent-13','agent-14','agent-15'},'Prepare exact approved content, without rewriting it. Server evaluates Admin policy, consent, sensitive intents, current conversation and limits. Other cases remain pending human review. Queued is not delivered.')
+def approved_reply(data,ctx,account):
+    from app.channels import service,automation,providers
+    try:
+        with connect() as c:
+            recipient=c.execute('SELECT * FROM reachwork_auth.channel_recipients WHERE id=%s AND workspace_id=%s',(data.recipient_id,ctx['workspace_id'])).fetchone()
+            if not recipient:raise providers.ChannelError('Recipient not found.')
+            book,body,subject=automation.content(c,ctx['workspace_id'],data.playbook_id,recipient)
+            if data.thread_id and not subject:
+                thread=c.execute('SELECT subject FROM reachwork_auth.channel_threads WHERE id=%s AND workspace_id=%s AND recipient_id=%s',(data.thread_id,ctx['workspace_id'],data.recipient_id)).fetchone()
+                if not thread:raise providers.ChannelError('Conversation not found.')
+                subject='Re: '+thread['subject']
+        return service.propose(service.Proposal(recipient_id=data.recipient_id,thread_id=data.thread_id,subject=subject,body=body),account,automatic_candidate=True,proof=ctx.get('channel_task'),book=book,source_run_id=ctx.get('run_id'))
+    except providers.ChannelError as error:raise ToolError(str(error))

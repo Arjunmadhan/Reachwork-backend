@@ -1,4 +1,5 @@
 """Google OAuth and fixed-endpoint adapters. Tokens stay encrypted on the server."""
+import re
 import base64
 import hashlib
 import json
@@ -162,6 +163,8 @@ def send_email(workspace_id,payload):
     token=access_token(workspace_id,SCOPES[2])
     with connect() as connection:sender=connection.execute('SELECT email FROM reachwork_auth.google_connections WHERE workspace_id=%s',(workspace_id,)).fetchone()['email']
     message=EmailMessage();message['To']=payload['to'];message['From']=sender;message['Subject']=payload['subject'];message.set_content(payload['body'])
+    reply_id=payload.get('in_reply_to','')
+    if reply_id and re.fullmatch(r'<[^<>\r\n]{1,490}>',reply_id):message['In-Reply-To']=reply_id;message['References']=reply_id
     return request_json('https://gmail.googleapis.com/gmail/v1/users/me/messages/send','POST',{'raw':base64.urlsafe_b64encode(message.as_bytes()).decode(),**({'threadId':payload['thread_external_id']} if payload.get('thread_external_id') else {})}, {'Authorization':'Bearer '+token})
 
 def create_meeting(workspace_id,payload,action_id):

@@ -9,6 +9,7 @@ from app.business.routes import profile_result, requirement_result
 from app.database import connect
 from .agents import catalog
 from .orchestration import orchestrate
+from .runtime import build_context
 from .models import ApplyPlan, CreateChat, MessageInput
 from .providers import ModelRefusal, ModelUnavailable, answer, status
 
@@ -114,16 +115,14 @@ def message(chat_id: UUID, data: MessageInput, request: Request):
         if len(row["messages"]) >= 100:
             raise HTTPException(422, "This conversation has reached 50 replies. Start a new mission.")
         if not status()["ready"]:
-            raise HTTPException(503, "AI is not configured. Your Admin can add a Gemini API key and model to the backend .env. Your message has not been sent.")
+            raise HTTPException(503, "AI is not available yet. Ask your workspace Admin to finish setup. Your message has not been sent.")
         requirement = selected_requirement(connection, account, row["requirement_id"])
-        profile = profile_result(connection, account)
-        # Only business context needed for planning, not business contact details.
-        business = {key: profile.get(key) for key in ("name", "industry", "offer", "region", "service_areas", "pricing_notes", "capacity_notes", "instructions")}
+        context = build_context(connection, account, row, data.message)
         history = [{"role": item["role"], "content": item["content"]} for item in row["messages"][-16:]]
         history.append({"role": "user", "content": data.message})
         charge_request(account)
         try:
-            plan, provider, model, trace = orchestrate(history, {"business": business, "requirement": requirement, "previous_proposal": row["plan"], "tools_connected": False, "specialist_instructions": catalog(connection, account["workspace_id"])})
+            plan, provider, model, trace = orchestrate(history, context)
         except ModelRefusal:
             raise HTTPException(422, "The AI could not help with that request. Rephrase your business goal. This message was not saved.")
         except ModelUnavailable as error:

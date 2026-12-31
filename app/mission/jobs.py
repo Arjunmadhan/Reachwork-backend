@@ -135,19 +135,15 @@ def run_one(run):
         if not tools.permitted(account,'discover_leads'):raise tools.ToolError('Mission permission was revoked.')
     def checkpoint(state):
         check()
+        run['checkpoint']=safe(state)
         with connect() as c:c.execute('UPDATE reachwork_auth.mission_runs SET checkpoint=%s,updated_at=now() WHERE id=%s AND lease_owner=%s',(Jsonb(safe(state)),run_id,owner))
     try:
         check();account=tools.live_account(run['user_id'],run['workspace_id'])
         with connect() as c:
             chat=c.execute('SELECT * FROM reachwork_auth.mission_chats WHERE id=%s AND workspace_id=%s AND user_id=%s',(run['chat_id'],run['workspace_id'],run['user_id'])).fetchone()
             if not chat or chat['version']!=run['chat_version']:raise tools.ToolError('Conversation changed before execution. Start a fresh task.')
-            profile=profile_result(c,account);requirement=None
-            if chat['requirement_id']:
-                row=c.execute('SELECT * FROM reachwork_auth.customer_requirements WHERE id=%s AND workspace_id=%s',(chat['requirement_id'],run['workspace_id'])).fetchone()
-                if not row or row['details']['status']=='Archived':raise tools.ToolError('The selected requirement is unavailable or archived.')
-                requirement=requirement_result(row)
-            context={'business':{k:profile.get(k) for k in ('name','industry','offer','region','service_areas','pricing_notes','capacity_notes','instructions')},'requirement':requirement,
-                'previous_proposal':chat['plan'],'specialist_instructions':catalog(c,run['workspace_id']),'tools_connected':google.connection_status(run['workspace_id'])}
+            from .runtime import build_context
+            context=build_context(c,account,chat,run['message'])
         history=[{'role':m['role'],'content':m['content']} for m in chat['messages'][-16:]]+[{'role':'user','content':run['message']}]
         if 'context_snapshot' in run['checkpoint']:
             context=run['checkpoint']['context_snapshot']
@@ -160,6 +156,7 @@ def run_one(run):
         event(run_id,'running',{'summary':'Mission started or resumed from its saved checkpoint.'})
         plan,provider,model,trace=orchestrate(history,context,execution={'run_id':run_id,'workspace_id':run['workspace_id'],'user_id':run['user_id'],'requirement':execution_requirement},
             checkpoint=run['checkpoint'],save_checkpoint=checkpoint,progress=lambda kind,detail:event(run_id,kind,detail),check_cancel=check)
+        execution_requirement=run['checkpoint'].get('resolved_requirement',execution_requirement)
         check()
         with connect() as c:
             current=c.execute('SELECT * FROM reachwork_auth.mission_runs WHERE id=%s FOR UPDATE',(run_id,)).fetchone()
@@ -169,8 +166,10 @@ def run_one(run):
             messages=[*chat['messages'],{'role':'user','content':run['message']},{'role':'assistant','content':plan.reply,'provider':provider,'model':model,'agents':trace,'run_id':str(run_id)}]
             c.execute('UPDATE reachwork_auth.mission_chats SET messages=%s,plan=%s,provider=%s,model=%s,plan_basis_version=%s,title=%s,version=version+1,updated_at=now() WHERE id=%s',
                 (Jsonb(messages),Jsonb(plan.model_dump(mode='json')),provider,model,execution_requirement['version'] if execution_requirement else None,plan.draft.name if plan.draft else chat['title'],run['chat_id']))
+            if execution_requirement and not chat['requirement_id']:
+                c.execute('UPDATE reachwork_auth.mission_chats SET requirement_id=%s WHERE id=%s',(execution_requirement['id'],run['chat_id']))
             waiting=c.execute("SELECT id FROM reachwork_auth.mission_actions WHERE run_id=%s AND status IN ('pending','approved','executing') LIMIT 1",(run_id,)).fetchone()
-            c.execute('UPDATE reachwork_auth.mission_runs SET status=%s,lease_until=NULL,updated_at=now() WHERE id=%s',('waiting_approval' if waiting else 'completed',run_id))
+            c.execute('UPDATE reachwork_auth.mission_runs SET status=%s,lease_until=NULL,updated_at=now() WHERE id=%s',('waiting_approval' if waiting else 'waiting_input' if plan.questions else 'completed',run_id))
         event(run_id,'finished',{'summary':'Response saved. Review pending actions in Inbox.' if waiting else 'Mission response saved.'})
     except Cancelled:
         if STOP.is_set():
@@ -200,6 +199,9 @@ def execute_action(action):
                 if action['kind']=='email' and req['details']['channel'] not in ('AI recommends','Email'):raise tools.ToolError('The requirement specifies a different outreach channel.')
                 ordinal=c.execute('SELECT count(*) AS n FROM reachwork_auth.mission_actions WHERE run_id=%s AND created_at<=%s',(run['id'],action['created_at'])).fetchone()['n']
                 if ordinal>req['details']['send_limit']:raise tools.ToolError('The current requirement contact limit blocks this action.')
+        if action['kind']=='email':
+            from .leads import outreach_guard
+            outreach_guard(action['payload']['to'],{'workspace_id':action['workspace_id']},creator)
         # Mark uncertainty before the external request. A crash never blindly retries a send.
         if action['kind']=='email':result=google.send_email(action['workspace_id'],tools.Email.model_validate(action['payload']).model_dump(mode='json'))
         else:result=google.create_meeting(action['workspace_id'],tools.Meeting.model_validate(action['payload']).model_dump(mode='json'),action['id'])
@@ -224,6 +226,8 @@ def loop():
                 action=c.execute("SELECT a.* FROM reachwork_auth.mission_actions a JOIN reachwork_auth.mission_runs r ON r.id=a.run_id WHERE r.queue_name=%s AND a.status='approved' AND NOT r.cancel_requested ORDER BY a.created_at FOR UPDATE OF a SKIP LOCKED LIMIT 1",(os.getenv('REACHWORK_QUEUE_NAME','main'),)).fetchone()
                 if action:c.execute("UPDATE reachwork_auth.mission_actions SET status='executing',updated_at=now() WHERE id=%s",(action['id'],))
             if action:execute_action(action)
+            from app.channels.service import tick as channel_tick
+            channel_tick()
             with connect() as c:c.execute("""UPDATE reachwork_auth.mission_runs r SET status='completed',updated_at=now() WHERE status='waiting_approval' AND NOT EXISTS(SELECT 1 FROM reachwork_auth.mission_actions a WHERE a.run_id=r.id AND a.status IN ('pending','approved','executing'))""")
         except Exception:log.exception('Execution worker iteration failed')
         STOP.wait(1)

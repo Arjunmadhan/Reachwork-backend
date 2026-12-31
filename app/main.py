@@ -62,3 +62,14 @@ async def redact_google_callback_query(request: Request, call_next):
     finally:
         if request.url.path == "/api/google/callback":
             request.scope["query_string"] = b""
+
+from app.mission.voice import router as voice_router
+app.include_router(voice_router,prefix="/api")
+
+from app.mission.hierarchy import router as hierarchy_router
+from app.mission.leads import router as leads_router
+app.include_router(hierarchy_router,prefix="/api")
+app.include_router(leads_router,prefix="/api")
+
+from app.channels.routes import router as channels_router
+app.include_router(channels_router,prefix="/api")

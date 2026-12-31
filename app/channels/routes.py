@@ -95,12 +95,18 @@ def sync_templates(request:Request):
   with connect() as c:
    a=admin_account(c,request);row=c.execute("SELECT credentials FROM reachwork_auth.channel_connections WHERE workspace_id=%s AND kind='whatsapp' AND enabled AND verified",(a['workspace_id'],)).fetchone()
    if not row:raise providers.ChannelError('Verify the WhatsApp connection first.')
-   cred=providers.decrypt(row['credentials']);result=providers.graph(cred['business_account_id']+'/message_templates?limit=100',cred['access_token'])
+   cred=providers.decrypt(row['credentials']);items=[];after=None
+   for _ in range(20):
+    from urllib.parse import urlencode
+    result=providers.graph(cred['business_account_id']+'/message_templates?'+urlencode({'limit':100,**({'after':after} if after else {})}),cred['access_token'])
+    items.extend(result.get('data',[]));after=result.get('paging',{}).get('cursors',{}).get('after') if result.get('paging',{}).get('next') else None
+    if not after:break
+   if after:raise providers.ChannelError('Template catalogue exceeds the sync limit; no partial catalogue was saved.')
    # Mark unseen templates unavailable; never retain stale approved state.
    c.execute("UPDATE reachwork_auth.channel_templates SET status='NOT_IN_LATEST_SYNC' WHERE workspace_id=%s",(a['workspace_id'],))
-   for t in result.get('data',[]):c.execute('''INSERT INTO reachwork_auth.channel_templates(workspace_id,template_id,name,language,status,components) VALUES(%s,%s,%s,%s,%s,%s)
+   for t in items:c.execute('''INSERT INTO reachwork_auth.channel_templates(workspace_id,template_id,name,language,status,components) VALUES(%s,%s,%s,%s,%s,%s)
     ON CONFLICT(workspace_id,template_id) DO UPDATE SET name=EXCLUDED.name,language=EXCLUDED.language,status=EXCLUDED.status,components=EXCLUDED.components,updated_at=now()''',(a['workspace_id'],t['id'],t['name'],t['language'],t['status'],Jsonb(t.get('components',[]))))
-   return {'synced':len(result.get('data',[])),'more_available':bool(result.get('paging',{}).get('next'))}
+   return {'synced':len(items),'more_available':False}
  except providers.ChannelError as e:raise fail(e)
 
 class Recipient(service.Input):
@@ -149,7 +155,7 @@ def outbox(request:Request):
  with connect() as c:
   a=session_account(c,request)
   if not any(tools.permitted(a,p) for p in ('view_inbox','draft_outreach','approve_outreach')):raise HTTPException(403,'Inbox access is required.')
-  return c.execute('SELECT id,recipient_id,thread_id,payload,status,error,external_id,created_at FROM reachwork_auth.channel_outbox WHERE workspace_id=%s ORDER BY created_at DESC LIMIT 100',(a['workspace_id'],)).fetchall()
+  return c.execute('SELECT id,recipient_id,thread_id,payload,status,error,external_id,created_at,authorization,source_run_id FROM reachwork_auth.channel_outbox WHERE workspace_id=%s ORDER BY created_at DESC LIMIT 100',(a['workspace_id'],)).fetchall()
 
 @router.post('/outbox/{proposal_id}/{decision}')
 def review(proposal_id:UUID,decision:str,request:Request):
@@ -185,9 +191,10 @@ def thread(thread_id:UUID,request:Request):
 @router.post('/threads/{thread_id}/takeover')
 def takeover(thread_id:UUID,request:Request):
  with connect() as c:
-  a=account(c,request,'draft_outreach');row=c.execute("UPDATE reachwork_auth.channel_threads SET control='human',updated_at=now() WHERE id=%s AND workspace_id=%s RETURNING id",(thread_id,a['workspace_id'])).fetchone()
+  a=account(c,request,'draft_outreach');row=c.execute("UPDATE reachwork_auth.channel_threads SET control='human',control_version=control_version+1,updated_at=now() WHERE id=%s AND workspace_id=%s RETURNING id",(thread_id,a['workspace_id'])).fetchone()
   if not row:raise HTTPException(404,'Conversation not found.')
   c.execute("UPDATE reachwork_auth.channel_outbox SET status='rejected',error='Human took over this conversation' WHERE thread_id=%s AND status IN ('pending','approved')",(thread_id,))
+  c.execute("UPDATE reachwork_auth.channel_incoming_jobs SET status='cancelled',error='Human took over' WHERE thread_id=%s AND status='queued'",(thread_id,))
  return {'control':'human'}
 
 @router.get('/hooks/whatsapp/{connection_id}')

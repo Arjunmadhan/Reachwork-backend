@@ -17,9 +17,12 @@ async def lifespan(_: FastAPI):
     initialize()
     from app.mission.jobs import start_worker, stop_worker
     start_worker()
+    from app.channels.automation import start_worker as start_channels, stop_worker as stop_channels
+    start_channels()
     try:
         yield
     finally:
+        stop_channels()
         stop_worker()
 
 
@@ -73,3 +76,9 @@ app.include_router(leads_router,prefix="/api")
 
 from app.channels.routes import router as channels_router
 app.include_router(channels_router,prefix="/api")
+
+from app.channels.policy_routes import router as channel_policy_router
+app.include_router(channel_policy_router,prefix='/api')
+
+app.include_router(channels_router,prefix='/api')
+
